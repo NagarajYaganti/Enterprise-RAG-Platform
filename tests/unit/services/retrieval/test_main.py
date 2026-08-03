@@ -24,3 +24,33 @@ def test_metrics_does_not_require_auth(client: TestClient) -> None:
     response = client.get("/metrics")
     assert response.status_code == 200
     assert "text/plain" in response.headers["content-type"]
+
+
+def test_ready_does_not_require_auth_and_reports_200_when_dependencies_are_up(
+    client: TestClient,
+) -> None:
+    response = client.get("/ready")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ready"
+    assert body["checks"]["postgres"]["ready"] is True
+    assert body["checks"]["qdrant"]["ready"] is True
+    assert body["checks"]["opensearch"]["ready"] is True
+
+
+def test_ready_reports_503_when_postgres_is_unreachable(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import retrieval.main
+
+    monkeypatch.setattr(
+        retrieval.main, "check_postgres", lambda engine: (False, "connection refused")
+    )
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "not_ready"
+    assert body["checks"]["postgres"] == {"ready": False, "error": "connection refused"}
+    assert body["checks"]["qdrant"]["ready"] is True

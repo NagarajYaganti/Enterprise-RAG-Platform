@@ -11,6 +11,7 @@ from connectors.postgres.repository import (
 )
 from connectors.postgres.session import get_engine, get_sessionmaker
 from core.models import ChatTurn, Chunk, Document, TokenUsageRecord
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 DATABASE_URL = "postgresql+psycopg://rag:rag@localhost:5432/rag_platform"
@@ -64,6 +65,83 @@ def test_document_upsert_and_get(session: Session) -> None:
     assert fetched is not None
     assert fetched.checksum == "checksum-1"
     assert fetched.tenant_id == "tenant-a"
+
+
+def test_create_if_absent_creates_a_new_document_and_returns_true(session: Session) -> None:
+    repo = DocumentRepository(session)
+
+    created = repo.create_if_absent(_make_document("tenant-a", "doc-new", "checksum-1"))
+    session.commit()
+
+    assert created is True
+    assert repo.get("tenant-a", "doc-new") is not None
+
+
+def test_create_if_absent_is_a_real_atomic_no_op_for_an_existing_id(session: Session) -> None:
+    # A real, previously-undiscovered gap (caught during a
+    # production-readiness audit): the old "if get(...) is None: upsert(...)"
+    # pattern was a read-then-write with a TOCTOU race window between two
+    # concurrent callers. create_if_absent's real `INSERT ... ON CONFLICT
+    # DO NOTHING` makes a second call for the same id a genuine no-op
+    # (returns False), not a race-prone re-check.
+    repo = DocumentRepository(session)
+    repo.create_if_absent(_make_document("tenant-a", "doc-existing", "checksum-1"))
+    session.commit()
+
+    created_again = repo.create_if_absent(
+        _make_document("tenant-a", "doc-existing", "checksum-DIFFERENT-would-be-ignored")
+    )
+    session.commit()
+
+    assert created_again is False
+    # The original row is untouched -- ON CONFLICT DO NOTHING never updates.
+    fetched = repo.get("tenant-a", "doc-existing")
+    assert fetched is not None
+    assert fetched.checksum == "checksum-1"
+
+
+def test_documents_unique_constraint_rejects_a_second_id_with_the_same_source_uri(
+    session: Session,
+) -> None:
+    # A real, previously-undiscovered concurrency gap (caught during a
+    # production-readiness audit): the primary key alone doesn't stop two
+    # DIFFERENT document ids from claiming the same (tenant_id, source_uri)
+    # -- a real possibility since SharePointConnector/BlobSourceConnector
+    # use their own external item_id/key as document_id, not the plain
+    # upload endpoint's uuid5(tenant, filename) scheme. This proves the new
+    # uq_documents_tenant_source_uri constraint is genuinely enforced by
+    # Base.metadata.create_all() (the same schema-creation path every test
+    # in this suite already relies on), not just present in the Alembic
+    # migration.
+    repo = DocumentRepository(session)
+    repo.upsert(
+        Document(
+            id="doc-first-id",
+            tenant_id="tenant-a",
+            source_uri="s3://bucket/shared-uri.pdf",
+            mime_type="application/pdf",
+            checksum="checksum-1",
+            version=1,
+            status="PARSED",
+        )
+    )
+    session.commit()
+
+    # upsert() flushes internally, so the real UniqueViolation surfaces
+    # right here, not at a later explicit commit().
+    with pytest.raises(IntegrityError):
+        repo.upsert(
+            Document(
+                id="doc-second-id",
+                tenant_id="tenant-a",
+                source_uri="s3://bucket/shared-uri.pdf",
+                mime_type="application/pdf",
+                checksum="checksum-2",
+                version=1,
+                status="PARSED",
+            )
+        )
+    session.rollback()
 
 
 def test_document_get_enforces_tenant_scope(session: Session) -> None:

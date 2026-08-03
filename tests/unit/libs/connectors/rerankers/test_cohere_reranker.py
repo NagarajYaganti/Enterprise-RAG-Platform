@@ -1,7 +1,9 @@
 from unittest.mock import MagicMock
 
 import cohere
+import pytest
 from connectors.rerankers.cohere_reranker import CohereReranker
+from core.circuit_breaker import CircuitBreakerOpenError
 from core.models import Chunk, ScoredChunk
 
 
@@ -64,6 +66,46 @@ def test_rerank_retries_on_rate_limit_then_succeeds() -> None:
 
     assert [c.chunk.id for c in reranked] == ["a"]
     assert reranker._client.rerank.call_count == 2
+
+
+def test_client_defaults_to_an_explicit_thirty_second_timeout() -> None:
+    reranker = CohereReranker(api_key="fake-key", model_id="rerank-v3.5")
+    assert reranker._client._client_wrapper.get_timeout() == 30.0
+
+
+def test_rerank_retries_on_gateway_timeout_then_succeeds() -> None:
+    reranker = CohereReranker(api_key="fake-key", model_id="rerank-v3.5")
+    candidates = [_scored_chunk("a", "alpha text")]
+
+    mock_response = MagicMock()
+    mock_response.results = [_result_item(0, 0.5)]
+    timeout_error = cohere.GatewayTimeoutError(body={"message": "gateway timeout"})
+    reranker._client.rerank = MagicMock(  # type: ignore[method-assign]
+        side_effect=[timeout_error, mock_response]
+    )
+
+    reranked = reranker.rerank("query", candidates, top_k=1)
+
+    assert [c.chunk.id for c in reranked] == ["a"]
+    assert reranker._client.rerank.call_count == 2
+
+
+def test_rerank_opens_the_circuit_after_repeated_failures_then_rejects_fast() -> None:
+    reranker = CohereReranker(api_key="fake-key", model_id="rerank-v3.5")
+    candidates = [_scored_chunk("a", "alpha text")]
+    reranker._client.rerank = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("downstream is down")
+    )
+
+    for _ in range(5):
+        with pytest.raises(RuntimeError):
+            reranker.rerank("query", candidates, top_k=1)
+
+    assert reranker._client.rerank.call_count == 5
+
+    with pytest.raises(CircuitBreakerOpenError):
+        reranker.rerank("query", candidates, top_k=1)
+    assert reranker._client.rerank.call_count == 5
 
 
 def test_rerank_empty_candidates_returns_empty_without_calling_sdk() -> None:

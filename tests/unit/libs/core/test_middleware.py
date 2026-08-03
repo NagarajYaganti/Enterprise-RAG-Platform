@@ -1,7 +1,8 @@
 import base64
 import json
 
-from core.middleware import TenantContextMiddleware
+from core.middleware import REQUEST_ID_HEADER, RequestIdMiddleware, TenantContextMiddleware
+from core.request_context import get_current_request_id
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
@@ -60,3 +61,54 @@ def test_second_tenant_gets_isolated_state() -> None:
 
     assert response_a.json() == {"tenant_id": "tenant-a"}
     assert response_b.json() == {"tenant_id": "tenant-b"}
+
+
+def _build_request_id_test_app() -> FastAPI:
+    test_app = FastAPI()
+    test_app.add_middleware(RequestIdMiddleware)
+
+    @test_app.get("/whoami")
+    def whoami() -> dict[str, str | None]:
+        # Read the contextvar from *inside* a handler -- proves the value
+        # is genuinely available to application code via context, not just
+        # stashed on the response header.
+        return {"request_id": get_current_request_id()}
+
+    return test_app
+
+
+def test_request_without_a_request_id_header_gets_one_minted() -> None:
+    test_client = TestClient(_build_request_id_test_app())
+
+    response = test_client.get("/whoami")
+
+    assert response.status_code == 200
+    minted = response.json()["request_id"]
+    assert minted is not None
+    assert response.headers[REQUEST_ID_HEADER] == minted
+
+
+def test_request_with_an_inbound_request_id_header_is_reused_not_replaced() -> None:
+    test_client = TestClient(_build_request_id_test_app())
+
+    response = test_client.get("/whoami", headers={REQUEST_ID_HEADER: "caller-supplied-id"})
+
+    assert response.json()["request_id"] == "caller-supplied-id"
+    assert response.headers[REQUEST_ID_HEADER] == "caller-supplied-id"
+
+
+def test_request_id_is_cleared_after_the_request_completes() -> None:
+    test_client = TestClient(_build_request_id_test_app())
+
+    test_client.get("/whoami")
+
+    assert get_current_request_id() is None
+
+
+def test_two_requests_get_different_minted_request_ids() -> None:
+    test_client = TestClient(_build_request_id_test_app())
+
+    response_a = test_client.get("/whoami")
+    response_b = test_client.get("/whoami")
+
+    assert response_a.json()["request_id"] != response_b.json()["request_id"]

@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from unittest.mock import MagicMock
 
 import pytest
 from connectors.keyword.opensearch_index import (
@@ -8,8 +9,11 @@ from connectors.keyword.opensearch_index import (
     ensure_index,
 )
 from connectors.vectorstores.errors import TenantMismatchError
+from core.circuit_breaker import CircuitBreakerOpenError
 from core.models import Chunk
 from opensearchpy import OpenSearch
+from opensearchpy.exceptions import ConnectionError as OpenSearchConnectionError
+from opensearchpy.exceptions import TransportError as OpenSearchTransportError
 
 INDEX_NAME = "test_opensearch_index"
 
@@ -117,6 +121,59 @@ def test_search_prefilters_on_acl_principals(client: OpenSearch) -> None:
     hits = index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
 
     assert {h.chunk_id for h in hits} == {"c3"}
+
+
+def test_search_retries_on_a_connection_error_then_succeeds() -> None:
+    mock_client = MagicMock(spec=OpenSearch)
+    connection_error = OpenSearchConnectionError("N/A", "boom", ConnectionRefusedError("boom"))
+    mock_client.search.side_effect = [
+        connection_error,
+        {"hits": {"hits": []}},
+    ]
+    index = OpenSearchIndex(mock_client, INDEX_NAME)
+
+    index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
+
+    assert mock_client.search.call_count == 2
+
+
+def test_search_retries_on_a_5xx_transport_error_then_succeeds() -> None:
+    mock_client = MagicMock(spec=OpenSearch)
+    server_error = OpenSearchTransportError(503, "Service Unavailable", {})
+    mock_client.search.side_effect = [server_error, {"hits": {"hits": []}}]
+    index = OpenSearchIndex(mock_client, INDEX_NAME)
+
+    index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
+
+    assert mock_client.search.call_count == 2
+
+
+def test_search_does_not_retry_on_a_4xx_transport_error() -> None:
+    mock_client = MagicMock(spec=OpenSearch)
+    client_error = OpenSearchTransportError(400, "Bad Request", {})
+    mock_client.search.side_effect = client_error
+    index = OpenSearchIndex(mock_client, INDEX_NAME)
+
+    with pytest.raises(OpenSearchTransportError):
+        index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
+
+    assert mock_client.search.call_count == 1
+
+
+def test_search_opens_the_circuit_after_repeated_failures_then_rejects_fast() -> None:
+    mock_client = MagicMock(spec=OpenSearch)
+    mock_client.search.side_effect = RuntimeError("downstream is down")
+    index = OpenSearchIndex(mock_client, INDEX_NAME)
+
+    for _ in range(5):
+        with pytest.raises(RuntimeError):
+            index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
+
+    assert mock_client.search.call_count == 5
+
+    with pytest.raises(CircuitBreakerOpenError):
+        index.search("tenant-a", "quarterly earnings", principals=["p1"], top_k=10)
+    assert mock_client.search.call_count == 5
 
 
 def test_delete_removes_only_the_target_document(client: OpenSearch) -> None:

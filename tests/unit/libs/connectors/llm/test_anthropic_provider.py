@@ -5,6 +5,7 @@ import httpx
 import pytest
 from anthropic.types import TextBlock
 from connectors.llm.anthropic_provider import AnthropicProvider
+from core.circuit_breaker import CircuitBreakerOpenError
 
 
 def _mock_message(text: str) -> MagicMock:
@@ -104,6 +105,77 @@ def test_generate_retries_on_rate_limit_then_succeeds() -> None:
 
     provider._client.messages.create = MagicMock(  # type: ignore[method-assign]
         side_effect=[rate_limit_error, _mock_message("ok")]
+    )
+
+    completion = provider.generate(
+        [{"role": "user", "content": "hi"}], "claude-sonnet-5", {"tenant_id": "tenant-acme"}
+    )
+
+    assert completion.text == "ok"
+    assert provider._client.messages.create.call_count == 2
+
+
+def test_client_defaults_to_an_explicit_thirty_second_timeout() -> None:
+    provider = AnthropicProvider(api_key="fake-key")
+    assert provider._client.timeout == 30.0
+
+
+def test_client_timeout_is_configurable() -> None:
+    provider = AnthropicProvider(api_key="fake-key", timeout=5.0)
+    assert provider._client.timeout == 5.0
+
+
+def test_generate_retries_on_connection_error_then_succeeds() -> None:
+    provider = AnthropicProvider(api_key="fake-key")
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    connection_error = anthropic.APIConnectionError(request=request)
+
+    provider._client.messages.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=[connection_error, _mock_message("ok")]
+    )
+
+    completion = provider.generate(
+        [{"role": "user", "content": "hi"}], "claude-sonnet-5", {"tenant_id": "tenant-acme"}
+    )
+
+    assert completion.text == "ok"
+    assert provider._client.messages.create.call_count == 2
+
+
+def test_generate_opens_the_circuit_after_repeated_failures_then_rejects_fast() -> None:
+    provider = AnthropicProvider(api_key="fake-key")
+    provider._client.messages.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("downstream is down")
+    )
+
+    for _ in range(5):
+        with pytest.raises(RuntimeError):
+            provider.generate(
+                [{"role": "user", "content": "hi"}], "claude-sonnet-5", {"tenant_id": "tenant-acme"}
+            )
+
+    assert provider._client.messages.create.call_count == 5
+
+    with pytest.raises(CircuitBreakerOpenError):
+        provider.generate(
+            [{"role": "user", "content": "hi"}], "claude-sonnet-5", {"tenant_id": "tenant-acme"}
+        )
+    assert provider._client.messages.create.call_count == 5
+
+
+def test_generate_retries_on_internal_server_error_then_succeeds() -> None:
+    provider = AnthropicProvider(api_key="fake-key")
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    body = {"error": {"message": "internal error"}}
+    response = httpx.Response(status_code=500, request=request, json=body)
+    server_error = anthropic.InternalServerError(
+        message="internal error", response=response, body=body
+    )
+
+    provider._client.messages.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=[server_error, _mock_message("ok")]
     )
 
     completion = provider.generate(

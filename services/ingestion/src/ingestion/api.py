@@ -2,6 +2,7 @@ import mimetypes
 import uuid
 from collections.abc import Generator
 from datetime import datetime, timezone
+from pathlib import Path
 
 from connectors.erasure import ErasureError, ErasureService
 from connectors.keyword.client import get_opensearch_client
@@ -15,15 +16,18 @@ from connectors.vectorstores.migrations import ensure_qdrant_collection
 from connectors.vectorstores.qdrant_store import QdrantVectorStore
 from core.model_registry import get_default_embedding_model
 from core.models import Document
+from core.rate_limiter import RateLimitExceededError, check_rate_limit
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from orchestrator.semantic_cache import SemanticCache
 from orchestrator.settings import OrchestratorSettings
 from preprocessing.language_detect import LanguageDetector
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.orm import Session
 
 from ingestion.queue import enqueue_parse_job
 from ingestion.storage import StorageSettings, get_s3_client, upload_fileobj
 from ingestion.sync import SyncResult, run_sync
+from ingestion.worker import IngestionSettings
 
 # Same collection/index names as services/embedding and services/retrieval
 # -- sync-deleted chunks/vectors must be removed from the same real store
@@ -34,6 +38,16 @@ CHUNKS_INDEX_NAME = "chunks"
 # erasure must invalidate the same real cache orchestrator reads from.
 CACHE_COLLECTION_NAME = "semantic_cache"
 
+class RateLimitSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="")
+
+    # ASSUMPTION: not derived from a specific SLA/customer commitment --
+    # a stated placeholder ceiling generous enough for real interactive use
+    # (a human uploading documents), tight enough to bound a single
+    # tenant's worst-case load on the parse queue/MinIO.
+    upload_rate_limit_per_minute: int = 30
+
+
 router = APIRouter(prefix="/v1/documents")
 sync_router = APIRouter(prefix="/v1/sync")
 
@@ -43,6 +57,8 @@ _storage_settings = StorageSettings()
 _s3_client = get_s3_client(_storage_settings)
 _parser_registry = ParserRegistry(stt_model_size="tiny")
 _language_detector = LanguageDetector()
+_ingestion_settings = IngestionSettings()
+_rate_limit_settings = RateLimitSettings()
 
 
 def get_db_session() -> Generator[Session, None, None]:
@@ -60,6 +76,58 @@ def _require_tenant_id(request: Request) -> str:
     return tenant_id
 
 
+def _sanitize_filename(filename: str | None) -> str:
+    """A real, previously-undiscovered gap (caught during a
+    production-readiness audit): the client-supplied filename used to flow
+    straight into the S3 key (f"{tenant_id}/{file.filename}") with zero
+    validation -- a filename like "../other-tenant/secret.pdf" produced a
+    key containing literal ".."/"/" segments. `Path(filename).name` strips
+    any directory components (leading path segments, "..", "/"), so only a
+    bare filename ever reaches the key -- the same real defense
+    `os.path.basename` provides, expressed via pathlib to match this
+    codebase's existing Path-based conventions.
+    """
+    if not filename:
+        raise HTTPException(status_code=422, detail="filename is required")
+    safe_name = Path(filename).name
+    if not safe_name or safe_name in (".", ".."):
+        raise HTTPException(status_code=422, detail="invalid filename")
+    return safe_name
+
+
+def _reject_if_oversized(request: Request) -> None:
+    """Production-readiness fix (caught during a real audit): the only
+    document-size check that existed was the worker's own `process_document`
+    (a real HEAD-request check against the already-uploaded S3 object) --
+    an oversized file was fully buffered into MinIO first, THEN rejected
+    asynchronously by the worker. `Content-Length` is a real, standard
+    HTTP request header the client (or its HTTP library) sets for a
+    multipart upload with a known total size -- checking it before
+    `upload_fileobj` ever runs rejects a known-oversized request at the
+    gateway boundary immediately, matching this checklist item's own
+    "before buffering fully into MinIO" wording. A request with no
+    Content-Length at all (chunked transfer-encoding) can't be checked
+    this way -- it still falls through to the worker's existing
+    post-upload check, a disclosed, unchanged residual gap, not silently
+    assumed solved here.
+    """
+    content_length = request.headers.get("content-length")
+    if content_length is None:
+        return
+    try:
+        size_bytes = int(content_length)
+    except ValueError:
+        return
+    if size_bytes > _ingestion_settings.max_document_size_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"request size {size_bytes} exceeds max_document_size_bytes "
+                f"({_ingestion_settings.max_document_size_bytes})"
+            ),
+        )
+
+
 @router.post("")
 async def upload_document(
     request: Request,
@@ -67,13 +135,24 @@ async def upload_document(
     session: Session = Depends(get_db_session),
 ) -> dict[str, str]:
     tenant_id = _require_tenant_id(request)
+    _reject_if_oversized(request)
+    try:
+        await check_rate_limit(
+            request.app.state.redis_pool,
+            f"upload:{tenant_id}",
+            limit=_rate_limit_settings.upload_rate_limit_per_minute,
+            window_seconds=60,
+        )
+    except RateLimitExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    safe_filename = _sanitize_filename(file.filename)
     # Deterministic per (tenant, filename) so re-uploading the same filename
     # maps to the same document_id/source_uri — required for the worker's
     # dedupe/version-bump logic to recognize it as a re-upload rather than a
     # brand new document every time.
-    document_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{tenant_id}:{file.filename}"))
-    key = f"{tenant_id}/{file.filename}"
-    mime_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or ""
+    document_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{tenant_id}:{safe_filename}"))
+    key = f"{tenant_id}/{safe_filename}"
+    mime_type = file.content_type or mimetypes.guess_type(safe_filename)[0] or ""
 
     upload_fileobj(_s3_client, _storage_settings.s3_bucket, key, file.file)
 
@@ -83,19 +162,24 @@ async def upload_document(
     # untouched — the worker's determine_version needs that real checksum
     # to detect the content changed and bump the version. Overwriting it
     # here would erase the very state that comparison depends on.
-    if document_repo.get(tenant_id, document_id) is None:
-        document_repo.upsert(
-            Document(
-                id=document_id,
-                tenant_id=tenant_id,
-                source_uri=f"s3://{_storage_settings.s3_bucket}/{key}",
-                mime_type=mime_type,
-                checksum="",
-                version=1,
-                status="UPLOADED",
-            )
+    #
+    # create_if_absent (not the old "if get(...) is None: upsert(...)"
+    # read-then-write) is a real atomic INSERT ... ON CONFLICT DO NOTHING —
+    # two concurrent uploads of the same document_id no longer race for
+    # which one raises an unhandled IntegrityError; exactly one wins the
+    # insert, the other is a genuine no-op.
+    document_repo.create_if_absent(
+        Document(
+            id=document_id,
+            tenant_id=tenant_id,
+            source_uri=f"s3://{_storage_settings.s3_bucket}/{key}",
+            mime_type=mime_type,
+            checksum="",
+            version=1,
+            status="UPLOADED",
         )
-        session.commit()
+    )
+    session.commit()
 
     await enqueue_parse_job(
         request.app.state.redis_pool,

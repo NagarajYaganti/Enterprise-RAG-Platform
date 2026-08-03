@@ -16,13 +16,30 @@ class StorageSettings(BaseSettings):
 
 
 def get_s3_client(settings: StorageSettings | None = None) -> object:
+    """Production-readiness fix (caught during a real audit): the Config
+    passed here previously set no `connect_timeout`/`read_timeout` at all --
+    botocore's own real defaults are 60s/60s (confirmed against the
+    installed package's `botocore.config.Config.OPTION_DEFAULTS`), which
+    lets one hung request block an ingestion worker far longer than
+    reasonable for a local/regional object store. Also adds `retries`
+    (botocore's real "standard" retry mode, confirmed a valid `Config`
+    option), which retries transient errors (timeouts, 5xx, throttling)
+    with botocore's own built-in backoff -- previously zero retry
+    configuration existed for S3 calls at all.
+    """
     settings = settings or StorageSettings()
     return boto3.client(
         "s3",
         endpoint_url=settings.s3_endpoint_url,
         aws_access_key_id=settings.s3_access_key,
         aws_secret_access_key=settings.s3_secret_key,
-        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            connect_timeout=10,
+            read_timeout=30,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
         region_name=settings.s3_region,
     )
 

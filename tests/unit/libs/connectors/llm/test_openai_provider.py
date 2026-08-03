@@ -4,6 +4,7 @@ import httpx
 import openai
 import pytest
 from connectors.llm.openai_provider import OpenAIChatProvider
+from core.circuit_breaker import CircuitBreakerOpenError
 
 
 def _mock_completion(text: str) -> MagicMock:
@@ -63,6 +64,82 @@ def test_generate_retries_on_rate_limit_then_succeeds() -> None:
 
     provider._client.chat.completions.create = MagicMock(  # type: ignore[method-assign]
         side_effect=[rate_limit_error, _mock_completion("ok")]
+    )
+
+    completion = provider.generate(
+        [{"role": "user", "content": "hi"}], "gpt-5.6-luna", {"tenant_id": "tenant-acme"}
+    )
+
+    assert completion.text == "ok"
+    assert provider._client.chat.completions.create.call_count == 2
+
+
+def test_client_defaults_to_an_explicit_thirty_second_timeout() -> None:
+    provider = OpenAIChatProvider(api_key="fake-key")
+    assert provider._client.timeout == 30.0
+
+
+def test_client_timeout_is_configurable() -> None:
+    provider = OpenAIChatProvider(api_key="fake-key", timeout=5.0)
+    assert provider._client.timeout == 5.0
+
+
+def test_generate_retries_on_connection_error_then_succeeds() -> None:
+    provider = OpenAIChatProvider(api_key="fake-key")
+
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    connection_error = openai.APIConnectionError(request=request)
+
+    provider._client.chat.completions.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=[connection_error, _mock_completion("ok")]
+    )
+
+    completion = provider.generate(
+        [{"role": "user", "content": "hi"}], "gpt-5.6-luna", {"tenant_id": "tenant-acme"}
+    )
+
+    assert completion.text == "ok"
+    assert provider._client.chat.completions.create.call_count == 2
+
+
+def test_generate_opens_the_circuit_after_repeated_failures_then_rejects_fast() -> None:
+    provider = OpenAIChatProvider(api_key="fake-key")
+    # A non-retryable error (not in the tenacity retry tuple) fails
+    # immediately -- each call counts as exactly one breaker failure, so 5
+    # calls trip the default failure_threshold=5.
+    provider._client.chat.completions.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("downstream is down")
+    )
+
+    for _ in range(5):
+        with pytest.raises(RuntimeError):
+            provider.generate(
+                [{"role": "user", "content": "hi"}], "gpt-5.6-luna", {"tenant_id": "tenant-acme"}
+            )
+
+    assert provider._client.chat.completions.create.call_count == 5
+
+    # The circuit is now open -- the 6th call must be rejected WITHOUT
+    # invoking the SDK client at all.
+    with pytest.raises(CircuitBreakerOpenError):
+        provider.generate(
+            [{"role": "user", "content": "hi"}], "gpt-5.6-luna", {"tenant_id": "tenant-acme"}
+        )
+    assert provider._client.chat.completions.create.call_count == 5
+
+
+def test_generate_retries_on_internal_server_error_then_succeeds() -> None:
+    provider = OpenAIChatProvider(api_key="fake-key")
+
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    body = {"error": {"message": "internal error"}}
+    response = httpx.Response(status_code=500, request=request, json=body)
+    server_error = openai.InternalServerError(
+        message="internal error", response=response, body=body
+    )
+
+    provider._client.chat.completions.create = MagicMock(  # type: ignore[method-assign]
+        side_effect=[server_error, _mock_completion("ok")]
     )
 
     completion = provider.generate(

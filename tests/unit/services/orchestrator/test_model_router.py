@@ -2,6 +2,8 @@ import logging
 
 import pytest
 from core.model_registry import ModelNotFoundError
+from core.request_context import set_current_request_id
+from core.tenant_context import set_current_tenant_id
 from orchestrator.model_router import ConfigModelRouter
 
 
@@ -77,6 +79,34 @@ def test_select_emits_structured_routing_decision_log() -> None:
     assert record.budget == 0.01  # type: ignore[attr-defined]
     assert "claude-sonnet-5" in record.candidates_considered  # type: ignore[attr-defined]
     assert record.is_fallback is False  # type: ignore[attr-defined]
+
+
+def test_select_log_line_carries_request_id_and_tenant_id_from_context() -> None:
+    """Production-readiness regression test: this call site was one of 4
+    in the whole codebase missing request_id/tenant_id entirely (caught
+    during a real audit) -- now that it's routed through
+    core.logging_context.log_with_context, it must actually pick up
+    whatever's in the ambient request/tenant context, mirroring what
+    RequestIdMiddleware/TenantContextMiddleware set on a real request.
+    """
+    target_logger = logging.getLogger("orchestrator.model_router")
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler()
+    handler.emit = records.append  # type: ignore[assignment]
+    target_logger.addHandler(handler)
+    set_current_request_id("req-abc123")
+    set_current_tenant_id("tenant-acme")
+    try:
+        router = ConfigModelRouter()
+        router.select(task="generation", language="en", complexity="simple", budget=0.01)
+    finally:
+        target_logger.removeHandler(handler)
+        set_current_request_id(None)
+        set_current_tenant_id(None)
+
+    assert len(records) == 1
+    assert records[0].request_id == "req-abc123"  # type: ignore[attr-defined]
+    assert records[0].tenant_id == "tenant-acme"  # type: ignore[attr-defined]
 
 
 def test_fallback_selection_is_logged_as_is_fallback_true() -> None:
