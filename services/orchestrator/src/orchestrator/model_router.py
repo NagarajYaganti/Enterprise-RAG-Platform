@@ -1,6 +1,8 @@
+import logging
 from typing import Any
 
 from core.interfaces import ModelRouter
+from core.logging_context import log_with_context
 from core.model_registry import ModelNotFoundError, get_default_llm_model, get_llm_models_for_task
 from core.policy_engine import evaluate_policy
 from observability.logging import get_json_logger
@@ -74,17 +76,17 @@ class ConfigModelRouter(ModelRouter):
                     "in config/models.yaml (no safe default exists for a non-generation task)"
                 )
             fallback_model = get_default_llm_model(self._path)
-            logger.info(
+            log_with_context(
+                logger,
+                logging.INFO,
                 "model_router.select",
-                extra={
-                    "model_id": fallback_model["id"],
-                    "task": task,
-                    "language": language,
-                    "complexity": complexity,
-                    "budget": budget,
-                    "candidates_considered": [],
-                    "is_fallback": True,
-                },
+                model_id=fallback_model["id"],
+                task=task,
+                language=language,
+                complexity=complexity,
+                budget=budget,
+                candidates_considered=[],
+                is_fallback=True,
             )
             return str(fallback_model["id"])
 
@@ -99,16 +101,16 @@ class ConfigModelRouter(ModelRouter):
             reverse=prefer_expensive,
         )[0]
 
-        logger.info(
+        log_with_context(
+            logger,
+            logging.INFO,
             "model_router.select",
-            extra={
-                "model_id": chosen["id"],
-                "task": task,
-                "language": language,
-                "complexity": complexity,
-                "budget": budget,
-                "candidates_considered": [c["id"] for c in candidates],
-                "is_fallback": False,
-            },
+            model_id=chosen["id"],
+            task=task,
+            language=language,
+            complexity=complexity,
+            budget=budget,
+            candidates_considered=[c["id"] for c in candidates],
+            is_fallback=False,
         )
         return str(chosen["id"])

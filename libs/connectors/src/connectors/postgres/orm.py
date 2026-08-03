@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Integer, String
+from sqlalchemy import JSON, DateTime, Integer, String, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -11,6 +11,19 @@ class Base(DeclarativeBase):
 
 class DocumentORM(Base):
     __tablename__ = "documents"
+    # A real, previously-undiscovered concurrency gap (caught during a
+    # production-readiness audit): the primary key (id) alone doesn't
+    # protect against two DIFFERENT document_ids racing to claim the same
+    # (tenant_id, source_uri) -- a real possibility, not hypothetical: the
+    # plain upload endpoint derives id deterministically from
+    # uuid5(tenant_id, filename), but SharePointConnector/BlobSourceConnector
+    # use their OWN external item_id/key as document_id instead (see
+    # connectors.sources.{sharepoint,blob}_connector) -- two sync runs (or a
+    # sync run racing a direct upload) could otherwise create two rows for
+    # what's logically the same document.
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "source_uri", name="uq_documents_tenant_source_uri"),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String, index=True, nullable=False)

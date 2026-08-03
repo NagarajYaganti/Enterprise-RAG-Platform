@@ -7,6 +7,7 @@ from typing import Any
 
 import boto3
 import pytest
+import redis
 from botocore.config import Config
 from connectors.keyword.opensearch_index import OpenSearchIndex, ensure_index
 from connectors.postgres.orm import Base
@@ -34,6 +35,19 @@ CACHE_COLLECTION_NAME = "semantic_cache"
 def _make_token(tenant_id: str) -> str:
     raw = json.dumps({"tenant_id": tenant_id}).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+@pytest.fixture(autouse=True)
+def _reset_upload_rate_limit() -> None:
+    """The upload rate limiter (core.rate_limiter, wired into
+    upload_document in this session's P3.14 work) is keyed per real Redis
+    key (`ratelimit:upload:tenant-acme`) with a 60s TTL -- without this,
+    leftover state from a PRIOR test run (not just within this run) could
+    accumulate toward the real limit and make an unrelated test flaky.
+    """
+    r = redis.Redis(host="localhost", port=6379)
+    r.delete("ratelimit:upload:tenant-acme")
+    r.close()
 
 
 @pytest.fixture()
@@ -83,6 +97,127 @@ def test_upload_creates_uploaded_document_and_enqueues_job(
     assert document is not None
     assert document.status == "UPLOADED"
     assert document.mime_type == "text/html"
+
+
+def test_upload_sanitizes_a_path_traversal_filename(
+    client: TestClient, session: Session
+) -> None:
+    # A real, previously-undiscovered gap (caught during a
+    # production-readiness audit): the client-supplied filename used to
+    # flow straight into the S3 key (f"{tenant_id}/{file.filename}") with
+    # zero sanitization -- a filename like this would have produced a key
+    # containing literal ".."/"/" segments. Path(filename).name strips
+    # everything but the final segment, so only "passwd.html" ever reaches
+    # the stored source_uri.
+    token = _make_token("tenant-acme")
+    with open(FIXTURES / "sample.html", "rb") as f:
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("../../etc/passwd.html", f, "text/html")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 200
+    document_id = response.json()["id"]
+    document = DocumentRepository(session).get("tenant-acme", document_id)
+    assert document is not None
+    assert ".." not in document.source_uri
+    assert document.source_uri == "s3://rag-documents/tenant-acme/passwd.html"
+
+
+def test_upload_rejects_a_request_over_the_rate_limit_with_429(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production-readiness regression test: no rate limiting existed
+    anywhere in the codebase before this. Against the REAL rate limiter
+    and REAL Redis (not mocked) -- proves a tenant that exceeds its
+    per-minute upload ceiling is rejected with 429, and that a request
+    under the ceiling still succeeds normally.
+    """
+    import ingestion.api
+
+    monkeypatch.setattr(
+        ingestion.api._rate_limit_settings, "upload_rate_limit_per_minute", 2
+    )
+    token = _make_token("tenant-acme")
+
+    for _ in range(2):
+        with open(FIXTURES / "sample.html", "rb") as f:
+            response = client.post(
+                "/v1/documents",
+                files={"file": ("sample.html", f, "text/html")},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+
+    with open(FIXTURES / "sample.html", "rb") as f:
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("sample.html", f, "text/html")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 429
+
+
+def test_upload_rejects_an_empty_filename(client: TestClient) -> None:
+    token = _make_token("tenant-acme")
+    with open(FIXTURES / "sample.html", "rb") as f:
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("", f, "text/html")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 422
+
+
+def test_upload_rejects_a_request_over_content_length_ceiling_with_413(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production-readiness regression test: the only size check that
+    existed was the WORKER's own post-upload check (a HEAD request against
+    an already-fully-uploaded MinIO object). This proves a known-oversized
+    request (via a real Content-Length header the test client sends for a
+    real fixture file) is rejected with 413 BEFORE `upload_fileobj` is
+    ever called -- not just "eventually detected."
+    """
+    import ingestion.api
+
+    monkeypatch.setattr(ingestion.api._ingestion_settings, "max_document_size_bytes", 50)
+    upload_calls: list[object] = []
+    monkeypatch.setattr(
+        ingestion.api, "upload_fileobj", lambda *args, **kwargs: upload_calls.append(args)
+    )
+    token = _make_token("tenant-acme")
+
+    with open(FIXTURES / "sample.html", "rb") as f:
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("sample.html", f, "text/html")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 413
+    assert upload_calls == []
+
+
+def test_upload_accepts_a_request_within_the_content_length_ceiling(
+    client: TestClient, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ingestion.api
+
+    monkeypatch.setattr(ingestion.api._ingestion_settings, "max_document_size_bytes", 10_000)
+    token = _make_token("tenant-acme")
+
+    with open(FIXTURES / "sample.html", "rb") as f:
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("sample.html", f, "text/html")},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert response.status_code == 200
 
 
 def test_get_status_for_nonexistent_document_is_404(client: TestClient) -> None:

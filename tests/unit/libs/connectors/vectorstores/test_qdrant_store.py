@@ -6,6 +6,7 @@ import pytest
 from connectors.vectorstores.errors import TenantMismatchError
 from connectors.vectorstores.migrations import ensure_qdrant_collection
 from connectors.vectorstores.qdrant_store import QdrantVectorStore
+from core.circuit_breaker import CircuitBreakerOpenError
 from core.models import EmbeddingRecord
 from qdrant_client import QdrantClient
 
@@ -107,6 +108,66 @@ def test_search_delegates_filter_to_qdrant_not_post_filtering() -> None:
     filter_str = str(call_kwargs["query_filter"])
     assert "tenant_id" in filter_str
     assert "acl_principals" in filter_str
+
+
+def test_search_retries_on_a_connection_failure_then_succeeds() -> None:
+    from qdrant_client.http.exceptions import ResponseHandlingException
+
+    mock_client = MagicMock(spec=QdrantClient)
+    connection_error = ResponseHandlingException(ConnectionError("boom"))
+    mock_client.query_points.side_effect = [connection_error, MagicMock(points=[])]
+    store = QdrantVectorStore(mock_client, COLLECTION)
+
+    store.search("tenant-a", [0.1, 0.2, 0.3, 0.4], principals=["p1"], top_k=5)
+
+    assert mock_client.query_points.call_count == 2
+
+
+def test_search_retries_on_a_5xx_response_then_succeeds() -> None:
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    mock_client = MagicMock(spec=QdrantClient)
+    server_error = UnexpectedResponse(
+        status_code=503, reason_phrase="Service Unavailable", content=b"", headers={}  # type: ignore[arg-type]
+    )
+    mock_client.query_points.side_effect = [server_error, MagicMock(points=[])]
+    store = QdrantVectorStore(mock_client, COLLECTION)
+
+    store.search("tenant-a", [0.1, 0.2, 0.3, 0.4], principals=["p1"], top_k=5)
+
+    assert mock_client.query_points.call_count == 2
+
+
+def test_search_does_not_retry_on_a_4xx_response() -> None:
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    mock_client = MagicMock(spec=QdrantClient)
+    client_error = UnexpectedResponse(
+        status_code=400, reason_phrase="Bad Request", content=b"", headers={}  # type: ignore[arg-type]
+    )
+    mock_client.query_points.side_effect = client_error
+    store = QdrantVectorStore(mock_client, COLLECTION)
+
+    with pytest.raises(UnexpectedResponse):
+        store.search("tenant-a", [0.1, 0.2, 0.3, 0.4], principals=["p1"], top_k=5)
+
+    assert mock_client.query_points.call_count == 1
+
+
+def test_search_opens_the_circuit_after_repeated_failures_then_rejects_fast() -> None:
+    mock_client = MagicMock(spec=QdrantClient)
+    mock_client.query_points.side_effect = RuntimeError("downstream is down")
+    store = QdrantVectorStore(mock_client, COLLECTION)
+
+    for _ in range(5):
+        with pytest.raises(RuntimeError):
+            store.search("tenant-a", [0.1, 0.2, 0.3, 0.4], principals=["p1"], top_k=5)
+
+    assert mock_client.query_points.call_count == 5
+
+    with pytest.raises(CircuitBreakerOpenError):
+        store.search("tenant-a", [0.1, 0.2, 0.3, 0.4], principals=["p1"], top_k=5)
+    assert mock_client.query_points.call_count == 5
 
 
 def test_delete_removes_only_the_target_document(client: QdrantClient) -> None:

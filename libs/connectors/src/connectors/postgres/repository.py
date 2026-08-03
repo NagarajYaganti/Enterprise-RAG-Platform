@@ -2,6 +2,7 @@ from typing import Any, cast
 
 from core.models import ChatTurn, Chunk, Document, TokenUsageRecord
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -83,6 +84,46 @@ class DocumentRepository:
         row.failure_reason = document.failure_reason
         self._session.flush()
         return _document_to_model(row)
+
+    def create_if_absent(self, document: Document) -> bool:
+        """A real, previously-undiscovered gap (caught during a
+        production-readiness audit): the API layer's own placeholder-row
+        creation used to be a naive read-then-write (`if get(...) is None:
+        upsert(...)`) -- two concurrent uploads of the same document_id can
+        both observe "not found" before either commits, and the second
+        commit then raises a raw, unhandled IntegrityError on the primary
+        key. A real `INSERT ... ON CONFLICT (id) DO NOTHING` is atomic at
+        the database level: exactly one concurrent caller's row wins,
+        everyone else's insert is a genuine no-op, never an exception.
+        Returns True if this call's row was the one actually created.
+
+        Uses `.returning(id)` to detect this, not `result.rowcount` --
+        verified empirically that psycopg3 (this project's real driver)
+        reports `rowcount == -1` for an `ON CONFLICT DO NOTHING` insert with
+        no `RETURNING` clause, regardless of whether a row was actually
+        inserted. `RETURNING` gives back the id on a real insert and
+        nothing on a real no-op, the documented, reliable way to tell them
+        apart.
+        """
+        stmt = (
+            pg_insert(DocumentORM)
+            .values(
+                id=document.id,
+                tenant_id=document.tenant_id,
+                source_uri=document.source_uri,
+                mime_type=document.mime_type,
+                checksum=document.checksum,
+                version=document.version,
+                status=document.status,
+                acl_principals=list(document.acl_principals),
+                failure_reason=document.failure_reason,
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+            .returning(DocumentORM.id)
+        )
+        result = self._session.execute(stmt)
+        self._session.flush()
+        return result.first() is not None
 
     def get(self, tenant_id: str, document_id: str) -> Document | None:
         row = self._session.get(DocumentORM, document_id)

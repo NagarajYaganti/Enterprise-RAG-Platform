@@ -1,16 +1,20 @@
+import threading
+import time
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
 import boto3
+import ingestion.worker
 import pytest
 from botocore.config import Config
 from connectors.parser_registry import ParserRegistry
 from connectors.postgres.orm import Base
 from connectors.postgres.repository import ChunkRepository, DocumentRepository
 from connectors.postgres.session import get_engine, get_sessionmaker
-from core.models import Document
-from ingestion.worker import IngestionSettings, process_document
+from core.models import Document, ParsedDocument
+from ingestion.worker import IngestionSettings, process_document, process_parsed_document
 from preprocessing.language_detect import LanguageDetector
 from sqlalchemy.orm import Session
 
@@ -146,6 +150,237 @@ def test_process_document_reupload_same_checksum_is_idempotent(
 
     assert document.version == 1
     assert len(first_chunks) == len(second_chunks)
+
+
+def test_process_document_redelivery_after_crash_before_chunks_committed_self_heals(
+    session: Session,
+    s3_client: Any,
+    parser_registry: ParserRegistry,
+    language_detector: LanguageDetector,
+) -> None:
+    """A real, previously-undiscovered idempotency bug (caught during a
+    production-readiness audit, not by any prior test): process_parsed_document
+    does two separate commits -- (1) the document row with its real checksum,
+    then (2) the chunks plus status=PARSED. If a worker is killed between the
+    two (a real process crash, not a caught exception), arq redelivers the
+    identical job. Before the fix, determine_version's checksum match alone
+    was enough to treat the redelivery as "already handled" (is_exact_duplicate
+    short-circuit), permanently marking the document PARSED with zero chunks --
+    unrecoverable by any future run, since every later attempt sees the same
+    matching checksum.
+
+    Simulates the crash directly (a real process-kill can't be injected via
+    an exception wrapper here, since nothing in process_parsed_document's
+    control flow between the two commits is an injectable seam) by manually
+    reproducing the exact intermediate DB state a real crash would leave:
+    document row committed with its real checksum, status still PARSING,
+    zero chunks persisted.
+    """
+    document = process_document(
+        session,
+        s3_client,
+        parser_registry,
+        language_detector,
+        "tenant-acme",
+        "doc-crash-recovery",
+        BUCKET,
+        "sample.html",
+        "text/html",
+    )
+    assert document.status == "PARSED"
+    real_checksum = document.checksum
+    assert real_checksum != ""
+
+    # Reproduce the crash: chunks are gone (as if the second commit never
+    # ran), but the document row keeps its real, already-persisted checksum
+    # and reverts to PARSING (the status a real mid-flight crash would leave
+    # behind, since the flip to PARSED only happens in that same, never-run
+    # second commit).
+    ChunkRepository(session).hard_delete_for_document("tenant-acme", "doc-crash-recovery")
+    DocumentRepository(session).upsert(
+        Document(**{**document.model_dump(), "status": "PARSING"})
+    )
+    session.commit()
+    assert ChunkRepository(session).list_for_document("tenant-acme", "doc-crash-recovery") == []
+
+    # "Redelivery": the identical job runs again against the exact same
+    # source content (same checksum) -- this must self-heal, not silently
+    # stay stuck.
+    healed = process_document(
+        session,
+        s3_client,
+        parser_registry,
+        language_detector,
+        "tenant-acme",
+        "doc-crash-recovery",
+        BUCKET,
+        "sample.html",
+        "text/html",
+    )
+
+    assert healed.status == "PARSED"
+    assert healed.checksum == real_checksum
+    healed_chunks = ChunkRepository(session).list_for_document(
+        "tenant-acme", "doc-crash-recovery"
+    )
+    assert len(healed_chunks) > 0
+    assert any("Onboarding Runbook" in c.text for c in healed_chunks)
+
+
+def test_process_parsed_document_concurrent_calls_for_same_document_do_not_double_chunks(
+    language_detector: LanguageDetector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real, previously-undiscovered concurrency gap (caught during a
+    production-readiness audit, not by any prior test): two workers
+    processing the same document_id concurrently (e.g. a redelivered arq
+    job racing the original) used to each independently supersede+insert a
+    full chunk set, doubling active chunks -- nothing serialized them.
+
+    Simulates two real concurrent callers with two SEPARATE database
+    connections/sessions (not one session shared across threads, which
+    would just be a different, unrealistic bug) racing to process the
+    exact same new document. The advisory lock in
+    connectors.postgres.session.advisory_lock must serialize them: exactly
+    one real chunk set should exist afterward, not two.
+
+    Thread scheduling alone is not a reliable way to force two threads to
+    actually be inside the critical section at the same moment (verified
+    empirically: without any delay, both threads' real DB round-trips can
+    happen to run sequentially anyway, passing even with the lock removed
+    -- a false negative, not proof the lock matters). A deliberate delay
+    injected into the FIRST call's chunking step gives the second thread a
+    real, guaranteed window to run its own full sequence while the first
+    is still in-flight -- the exact interleaving a real crash-and-redeliver
+    or a genuine double-enqueue would risk.
+    """
+    tenant_id = "tenant-acme"
+    engine = get_engine(DATABASE_URL)
+    session_factory = get_sessionmaker(engine)
+
+    def _parsed_for(document_id: str) -> ParsedDocument:
+        return ParsedDocument(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            raw_text="Section One heading and a short paragraph of body text under it.",
+            structural_elements=[
+                {"category": "Title", "text": "One"},
+                {"text": "a"},
+                {"text": "b"},
+            ],
+            mime_type="text/html",
+            source_uri=f"s3://rag-worker-test/{document_id}",
+            checksum="concurrent-race-checksum",
+            acl_principals=["public"],
+        )
+
+    # A fresh, unique id per test run (not a fixed literal) -- this test
+    # doesn't use the module's shared `session` fixture (which wipes every
+    # table before each test), so a fixed id risks colliding with leftover
+    # rows from a prior manual/interrupted run of this same test.
+    run_id = uuid.uuid4().hex[:8]
+
+    # Control: one real, single, sequential run -- the real chunk count a
+    # correct concurrent run must ALSO produce, not a hardcoded/guessed
+    # number (this codebase's own chunking strategy determines it).
+    control_id = f"doc-concurrent-race-control-{run_id}"
+    control_session = session_factory()
+    try:
+        process_parsed_document(
+            control_session,
+            language_detector,
+            tenant_id,
+            control_id,
+            "text/html",
+            _parsed_for(control_id).source_uri,
+            _parsed_for(control_id),
+        )
+        expected_chunk_count = len(
+            ChunkRepository(control_session).list_for_document(
+                tenant_id, control_id, active_only=True
+            )
+        )
+    finally:
+        control_session.close()
+    assert expected_chunk_count > 0
+
+    # The real race: two separate connections/sessions processing the same
+    # NEW document_id concurrently. A deliberate delay on the FIRST call to
+    # actually reach the chunking step guarantees the second call gets a
+    # real window to run its own full sequence while the first is
+    # in-flight -- applied only now (after the control run above already
+    # used the real, undelayed run_pipeline) so it affects exactly the two
+    # concurrent calls below.
+    call_lock = threading.Lock()
+    call_count = {"n": 0}
+    real_run_pipeline = ingestion.worker.run_pipeline  # type: ignore[attr-defined]
+
+    def _delayed_run_pipeline(*args: Any, **kwargs: Any) -> Any:
+        with call_lock:
+            call_count["n"] += 1
+            is_first_call = call_count["n"] == 1
+        if is_first_call:
+            time.sleep(1.0)
+        return real_run_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion.worker, "run_pipeline", _delayed_run_pipeline)
+
+    document_id = f"doc-concurrent-race-{run_id}"
+    parsed = _parsed_for(document_id)
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        thread_session = session_factory()
+        try:
+            process_parsed_document(
+                thread_session,
+                language_detector,
+                tenant_id,
+                document_id,
+                "text/html",
+                parsed.source_uri,
+                parsed,
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for the main thread to assert on
+            errors.append(exc)
+        finally:
+            thread_session.close()
+
+    t1 = threading.Thread(target=_run)
+    t2 = threading.Thread(target=_run)
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+
+    assert errors == []
+
+    verify_session = session_factory()
+    try:
+        active_chunks = ChunkRepository(verify_session).list_for_document(
+            tenant_id, document_id, active_only=True
+        )
+        all_chunks = ChunkRepository(verify_session).list_for_document(
+            tenant_id, document_id, active_only=False
+        )
+        assert len(active_chunks) == expected_chunk_count
+        # The stronger assertion: TOTAL rows (active + superseded) must also
+        # match the single-run control exactly. Checking active-only alone
+        # is a false-negative trap -- verified empirically: two real,
+        # unsynchronized concurrent writers each insert a full chunk set,
+        # but supersede_for_document's "flip whatever's currently active"
+        # logic makes the SECOND writer's supersede call silently flip the
+        # FIRST writer's already-inserted chunks to "superseded" before
+        # inserting its own -- so active_only's count alone still matches
+        # the control by coincidence, while real superseded-garbage rows
+        # from a document's very first (never-before-superseded) run leak
+        # in underneath, which the control (a real first-ever run) proves
+        # should be zero.
+        assert len(all_chunks) == expected_chunk_count
+        document = DocumentRepository(verify_session).get(tenant_id, document_id)
+        assert document is not None
+        assert document.status == "PARSED"
+    finally:
+        verify_session.close()
 
 
 def test_process_document_reupload_different_content_bumps_version_and_supersedes(

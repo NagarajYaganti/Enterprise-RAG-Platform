@@ -1,6 +1,9 @@
+from typing import Any
+
 from arq import ArqRedis, create_pool
 from arq.connections import RedisSettings
 from arq.jobs import Job
+from core.dlq import replay_dlq
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,3 +39,23 @@ async def enqueue_parse_job(
         key=key,
         mime_type=mime_type,
     )
+
+
+async def replay_parse_dlq(redis_pool: ArqRedis, dlq_key: str) -> int:
+    """Production-readiness fix: re-enqueues every entry currently in
+    ingestion's dead-letter queue as a fresh `parse_document` job,
+    returning how many were replayed. See core.dlq.replay_dlq for the
+    shared pop-one-at-a-time semantics.
+    """
+
+    async def _reenqueue(entry: dict[str, Any]) -> Job | None:
+        return await enqueue_parse_job(
+            redis_pool,
+            entry["tenant_id"],
+            entry["document_id"],
+            entry["bucket"],
+            entry["key"],
+            entry["mime_type"],
+        )
+
+    return await replay_dlq(redis_pool, dlq_key, _reenqueue)

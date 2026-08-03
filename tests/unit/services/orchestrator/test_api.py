@@ -3,6 +3,7 @@ import json
 from collections.abc import Generator
 
 import pytest
+import redis
 from connectors.postgres.orm import Base
 from connectors.postgres.repository import ChatSessionRepository
 from connectors.postgres.session import get_engine, get_sessionmaker
@@ -29,6 +30,20 @@ def client() -> Generator[TestClient, None, None]:
         yield c
 
 
+@pytest.fixture(autouse=True)
+def _reset_generate_rate_limit() -> None:
+    """The /v1/generate rate limiter (core.rate_limiter, wired into
+    generate_endpoint in this session's P3.14 work) is keyed per real
+    Redis key with a 60s TTL -- without this, leftover state from a PRIOR
+    test run (not just within this run, and not just from this file's
+    dozens of "tenant-api-test" calls) could accumulate toward the real
+    limit and make an unrelated test flaky.
+    """
+    r = redis.Redis(host="localhost", port=6379)
+    r.delete("ratelimit:generate:tenant-api-test")
+    r.close()
+
+
 @pytest.fixture()
 def session() -> Generator[Session, None, None]:
     engine = get_engine(DATABASE_URL)
@@ -53,6 +68,124 @@ def test_generate_without_auth_is_rejected(client: TestClient) -> None:
     response = client.post("/v1/generate", json={"text": "hello", "session_id": "s-1"})
 
     assert response.status_code == 401
+
+
+def test_generate_rejects_a_request_over_the_rate_limit_with_429(
+    client: TestClient, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Production-readiness regression test: no rate limiting existed
+    anywhere in the codebase before this. Against the REAL rate limiter
+    and REAL Redis (not mocked) -- proves a tenant that exceeds its
+    per-minute generate ceiling is rejected with 429.
+    """
+    import orchestrator.api
+
+    monkeypatch.setattr(
+        orchestrator.api._rate_limit_settings, "generate_rate_limit_per_minute", 1
+    )
+    token = _make_token("tenant-api-test")
+
+    first = client.post(
+        "/v1/generate",
+        json={"text": "hello", "session_id": "s-1"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert first.status_code == 200
+
+    second = client.post(
+        "/v1/generate",
+        json={"text": "hello", "session_id": "s-1"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert second.status_code == 429
+
+
+def test_generate_rejects_empty_text_with_422(client: TestClient) -> None:
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "", "session_id": "s-1"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_generate_rejects_oversized_text_with_422(client: TestClient) -> None:
+    """Production-readiness regression test: `text` was previously
+    unbounded -- a multi-megabyte body would have reached the LLM
+    provider before any check fired.
+    """
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "a" * 8001, "session_id": "s-1"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_generate_accepts_text_at_the_max_length_boundary(
+    client: TestClient, session: Session
+) -> None:
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "a" * 8000, "session_id": "s-1"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("top_k", [0, -1, 101])
+def test_generate_rejects_out_of_range_top_k_with_422(client: TestClient, top_k: int) -> None:
+    """Production-readiness regression test: `top_k` was previously
+    unbounded/allowed-negative -- a value like -1 or 10_000_000 would
+    have reached the vector/keyword store search calls directly.
+    """
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "hello", "session_id": "s-1", "top_k": top_k},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_generate_rejects_negative_budget_with_422(client: TestClient) -> None:
+    """Production-readiness regression test: `budget` was previously
+    allowed to be negative -- ModelRouter's own `_within_budget` would
+    treat that as "nothing fits," a confusing 404-shaped failure for what
+    should be a 422 input-validation error at the boundary.
+    """
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "hello", "session_id": "s-1", "budget": -0.01},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 422
+
+
+def test_generate_accepts_zero_budget(client: TestClient, session: Session) -> None:
+    token = _make_token("tenant-api-test")
+
+    response = client.post(
+        "/v1/generate",
+        json={"text": "hello", "session_id": "s-1", "budget": 0},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
 
 
 def test_generate_with_no_matching_chunks_refuses(client: TestClient, session: Session) -> None:

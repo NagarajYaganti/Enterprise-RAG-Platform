@@ -6,9 +6,12 @@ from typing import Any
 from connectors.postgres.repository import ChatSessionRepository
 from connectors.postgres.session import get_engine, get_sessionmaker
 from core.models import AgentTrace, ChatTurn, Query, RetrievalFilters
+from core.rate_limiter import RateLimitExceededError, check_rate_limit
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from orchestrator.agent.tool_runtime import (
     MaxIterationsExceededError,
@@ -19,10 +22,22 @@ from orchestrator.agent.tool_runtime import (
 from orchestrator.pipeline import LLMProviderNotConfiguredError, orchestrate
 from orchestrator.settings import OrchestratorSettings
 
+
+class RateLimitSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="")
+
+    # ASSUMPTION: not derived from a specific SLA/customer commitment --
+    # generous enough for real interactive use (a chat session), tight
+    # enough to bound a single tenant's worst-case load on the LLM
+    # provider/vector store this endpoint fans out to.
+    generate_rate_limit_per_minute: int = 60
+
+
 router = APIRouter(prefix="/v1")
 
 _engine = get_engine()
 _session_factory = get_sessionmaker(_engine)
+_rate_limit_settings = RateLimitSettings()
 
 
 def get_db_session() -> Generator[Session, None, None]:
@@ -51,15 +66,38 @@ class GenerateFilterRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
-    text: str
+    """Production-readiness fix (caught during a real audit): every field
+    here was previously unconstrained -- an unbounded `text` (a
+    multi-megabyte body would reach the LLM provider before any check
+    fired), an unbounded/negative `top_k` (e.g. -1 or 10_000_000 reaching
+    the vector/keyword store search calls directly), and an unbounded/
+    negative `budget` (ModelRouter's own `_within_budget` treats a
+    negative ceiling as "nothing fits," but that's a confusing 404-shaped
+    failure for what should be a 422 input-validation error at the
+    boundary). FastAPI/Pydantic reject a violating request with a 422
+    before any handler code runs -- these are real request-time checks,
+    not documentation.
+
+    `max_length=8000` on `text` is a stated ASSUMPTION (not derived from a
+    specific SLA or a specific LLM's real context window) -- generously
+    sized for a real user query/prompt, not a full document (ingestion's
+    own 50MB document ceiling is a separate, already-existing check for a
+    completely different payload shape). `top_k` bounds (1-100) match
+    every VectorStore/KeywordIndex adapter's own real `top_k: int = 10`
+    default magnitude -- 100 comfortably covers any real reranking fan-in
+    this codebase's reranker stage uses, without allowing a request to
+    force an unbounded store scan.
+    """
+
+    text: str = Field(min_length=1, max_length=8000)
     session_id: str
     user_id: str = ""
-    top_k: int = 10
+    top_k: int = Field(default=10, ge=1, le=100)
     domain: str = "common"
     language: str = "en"
     filters: GenerateFilterRequest = Field(default_factory=GenerateFilterRequest)
     principals: list[str] = Field(default_factory=list)
-    budget: float | None = None
+    budget: float | None = Field(default=None, ge=0)
 
 
 class GenerateResponse(BaseModel):
@@ -74,12 +112,35 @@ class GenerateResponse(BaseModel):
 
 
 @router.post("/generate", response_model=GenerateResponse)
-def generate_endpoint(
+async def generate_endpoint(
     request: Request,
     body: GenerateRequest,
     session: Session = Depends(get_db_session),
 ) -> GenerateResponse:
     tenant_id = _require_tenant_id(request)
+    # Production-readiness fix (caught during a real audit): no rate
+    # limiting existed anywhere. This endpoint is now `async def` (it used
+    # to be a plain sync `def`, which FastAPI ran in a worker thread) so
+    # the rate-limit check can genuinely await the shared, persistent
+    # `app.state.redis_pool` on the event loop it was actually created on
+    # -- a real redis.asyncio connection is bound to the event loop it was
+    # first used on, so calling it via `asyncio.run()` from a fresh worker
+    # thread each request (the first approach tried here) closed that
+    # connection's loop out from under it on the very next request,
+    # confirmed via a real `RuntimeError: Event loop is closed` failure.
+    # orchestrate()'s own chain of blocking Qdrant/OpenSearch/LLM-provider
+    # calls is explicitly run via `run_in_threadpool` below, preserving
+    # the same non-blocking-event-loop guarantee the old sync `def` gave
+    # for free.
+    try:
+        await check_rate_limit(
+            request.app.state.redis_pool,
+            f"generate:{tenant_id}",
+            limit=_rate_limit_settings.generate_rate_limit_per_minute,
+            window_seconds=60,
+        )
+    except RateLimitExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     deps = request.app.state.orchestration_dependencies
     retrieval_settings = request.app.state.retrieval_settings
@@ -98,7 +159,8 @@ def generate_endpoint(
     history = chat_repo.get_history(tenant_id, body.user_id, body.session_id)
 
     try:
-        result = orchestrate(
+        result = await run_in_threadpool(
+            orchestrate,
             session,
             deps,
             query,

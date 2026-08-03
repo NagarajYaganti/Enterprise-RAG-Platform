@@ -32,3 +32,14 @@ def test_get_opensearch_client_explicit_args_override_env(
     monkeypatch.setenv("OPENSEARCH_PORT", "9999")
     client = get_opensearch_client(host="explicit-host", port=1234)
     assert client.transport.hosts == [{"host": "explicit-host", "port": 1234}]
+
+
+def test_get_opensearch_client_defaults_to_an_explicit_thirty_second_timeout_and_retries() -> None:
+    client = get_opensearch_client()
+    assert client.transport.connection_pool.connections[0].timeout == 30
+    assert client.transport.retry_on_timeout is True
+
+
+def test_get_opensearch_client_timeout_is_configurable() -> None:
+    client = get_opensearch_client(settings=OpenSearchSettings(opensearch_timeout=5))
+    assert client.transport.connection_pool.connections[0].timeout == 5

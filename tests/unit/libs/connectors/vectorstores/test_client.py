@@ -21,3 +21,13 @@ def test_get_qdrant_client_explicit_url_overrides_env(monkeypatch: pytest.Monkey
     monkeypatch.setenv("QDRANT_URL", "http://qdrant-host:9999")
     client = get_qdrant_client(url="http://explicit-host:1234")
     assert client._init_options["url"] == "http://explicit-host:1234"
+
+
+def test_get_qdrant_client_defaults_to_an_explicit_thirty_second_timeout() -> None:
+    client = get_qdrant_client()
+    assert client._init_options["timeout"] == 30
+
+
+def test_get_qdrant_client_timeout_is_configurable() -> None:
+    client = get_qdrant_client(settings=QdrantSettings(qdrant_timeout=5))
+    assert client._init_options["timeout"] == 5

@@ -1,4 +1,4 @@
-import json
+import logging
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -11,7 +11,9 @@ from connectors.postgres.session import get_engine, get_sessionmaker
 from connectors.vectorstores.client import get_qdrant_client
 from connectors.vectorstores.migrations import ensure_qdrant_collection
 from connectors.vectorstores.qdrant_store import QdrantVectorStore
+from core.dlq import push_to_dlq
 from core.interfaces import EmbeddingProvider, KeywordIndex, KnowledgeGraph, VectorStore
+from core.logging_context import log_with_context
 from core.models import EmbeddingRecord
 from observability.logging import get_json_logger
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -65,14 +67,15 @@ def _resolve_embedding_target(
     index_name = outcome["index_name"]
 
     if route_model_id != bound_model_id:
-        logger.warning(
+        log_with_context(
+            logger,
+            logging.WARNING,
             "embedding_policy.model_mismatch_fallback",
-            extra={
-                "routed_model_id": route_model_id,
-                "bound_model_id": bound_model_id,
-                "collection_name": collection_name,
-                "index_name": index_name,
-            },
+            tenant_id=tenant_id,
+            routed_model_id=route_model_id,
+            bound_model_id=bound_model_id,
+            collection_name=collection_name,
+            index_name=index_name,
         )
         return default_vector_store, default_keyword_index
 
@@ -87,9 +90,13 @@ def _resolve_embedding_target(
         # No real clients available to construct an alternate store with
         # (e.g. a direct unit-level call that only passed the default
         # store/index) -- fall back rather than crash.
-        logger.warning(
+        log_with_context(
+            logger,
+            logging.WARNING,
             "embedding_policy.no_client_for_alt_collection_fallback",
-            extra={"collection_name": collection_name, "index_name": index_name},
+            tenant_id=tenant_id,
+            collection_name=collection_name,
+            index_name=index_name,
         )
         return default_vector_store, default_keyword_index
 
@@ -238,22 +245,23 @@ async def embed_chunks(
             )
         except Exception as exc:
             # arq has no built-in dead-letter queue (verified against the
-            # installed version) — hand-built here. Only push to the DLQ on
-            # the last allowed try, so transient failures that will still be
-            # retried by arq don't get recorded as permanently dead yet.
+            # installed version) — core.dlq.push_to_dlq is the shared,
+            # first-party primitive both this worker and ingestion's use.
+            # Only push to the DLQ on the last allowed try, so transient
+            # failures that will still be retried by arq don't get recorded
+            # as permanently dead yet.
             if ctx.get("job_try", 1) >= MAX_TRIES:
                 redis_pool = ctx["redis"]  # arq auto-populates this
-                await redis_pool.lpush(
+                await push_to_dlq(
+                    redis_pool,
                     DLQ_KEY,
-                    json.dumps(
-                        {
-                            "tenant_id": tenant_id,
-                            "document_id": document_id,
-                            "model_id": model_id,
-                            "model_version": model_version,
-                            "error": str(exc),
-                        }
-                    ),
+                    {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "model_id": model_id,
+                        "model_version": model_version,
+                        "error": str(exc),
+                    },
                 )
             raise
 
@@ -284,6 +292,7 @@ async def on_startup(ctx: dict[str, Any]) -> None:
     model = get_default_embedding_model()
 
     engine = get_engine()
+    ctx["engine"] = engine
     ctx["session_factory"] = get_sessionmaker(engine)
 
     qdrant_client = get_qdrant_client()
@@ -315,9 +324,32 @@ async def on_startup(ctx: dict[str, Any]) -> None:
         ctx["entity_extractor"] = SpacyEntityExtractor(ner_model["id"])
 
 
+async def on_shutdown(ctx: dict[str, Any]) -> None:
+    """Production-readiness fix (caught during a real audit), same
+    rationale as ingestion.worker's own on_shutdown: releases what
+    on_startup acquired (Postgres engine, Qdrant/OpenSearch clients) --
+    previously nothing was released on shutdown at all.
+    """
+    engine = ctx.get("engine")
+    if engine is not None:
+        engine.dispose()
+    qdrant_client = ctx.get("qdrant_client")
+    if qdrant_client is not None:
+        qdrant_client.close()
+    opensearch_client = ctx.get("opensearch_client")
+    if opensearch_client is not None:
+        opensearch_client.close()
+
+
 class WorkerSettings:
     functions = [embed_chunks]
     on_startup = on_startup
+    on_shutdown = on_shutdown
     queue_name = EMBED_QUEUE_NAME
     max_tries = MAX_TRIES
+    # ASSUMPTION: 25s is not derived from a specific SLA -- see
+    # ingestion.worker.WorkerSettings.job_completion_wait's own comment for
+    # the same rationale (a real k8s terminationGracePeriodSeconds is an
+    # ops config value, not something this code can enforce).
+    job_completion_wait = 25
     redis_settings: RedisSettings = get_redis_settings()
